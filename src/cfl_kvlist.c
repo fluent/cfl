@@ -111,6 +111,7 @@ struct cfl_kvlist *cfl_kvlist_create_in(struct cfl_arena *arena)
     list->parent_array = NULL;
     list->parent_kvlist = NULL;
     list->arena = arena;
+    list->nesting = 1;
 
     return list;
 }
