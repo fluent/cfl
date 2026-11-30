@@ -904,7 +904,8 @@ int cfl_kvlist_rename_s(struct cfl_kvlist *list,
     source = NULL;
     cfl_list_foreach(head, &list->list) {
         pair = cfl_list_entry(head, struct cfl_kvpair, _head);
-        if (cfl_sds_len(pair->key) == old_key_size &&
+        /* the first match, which is the pair a fetch returns */
+        if (source == NULL && cfl_sds_len(pair->key) == old_key_size &&
             memcmp(pair->key, old_key, old_key_size) == 0) {
             source = pair;
         }
