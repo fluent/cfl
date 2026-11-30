@@ -4,6 +4,33 @@ This file records the notable changes in each CFL release.
 
 ## Unreleased
 
+- Fixed defects found by an audit of the interfaces other than map views:
+  - The nesting limit of arrays and kvlists now also applies to a value that
+    was built before it is attached, so a graph cannot get deeper than the
+    limit and destroying or printing one cannot exhaust the stack. Attaching
+    such a value fails like any other rejected insert. `struct cfl_array` and
+    `struct cfl_kvlist` have a new `nesting` member.
+  - `cfl_variant_create_from_array()` and `cfl_variant_create_from_kvlist()`
+    return `NULL` for a container that lives in an arena, which closed the
+    one path that attached arena data to a heap graph. `cfl_object_set()`
+    wraps a container with a variant of the container's allocator.
+  - Arena strings grow by doubling. Appending to one no longer leaves a full
+    copy behind on every call.
+  - `cfl_list_cat()` with an empty source list no longer corrupts it.
+  - Arenas append new chunks at the end of their chunk list, so a request
+    that needs a new chunk does not walk every full chunk first.
+  - `cfl_utils_split()` no longer returns an empty entry for separators at
+    the end of the input, and the entry that holds the rest of the line does
+    not start with a separator.
+  - `cfl_kvlist_rename_s()` renames the first pair with the key, the one a
+    fetch returns. An empty bytes value prints as `""`, and a variant without
+    its container prints as `null`. The `cfl_container_*_contains_*()` walks
+    count one level per container.
+  - The runtime error report prints the right text when built with
+    `_GNU_SOURCE`.
+  - Documented: `cfl_sds_printf()` arguments must not point into the string,
+    what `cfl_arena_bytes_used()` counts, the pair `cfl_kvpair_take_value()`
+    leaves behind, and that `cfl_kv` stores an empty value as `NULL`.
 - Added map views (`cfl_view.h`, documented in `VIEW.md`): a
   performance optimization for high-load data transformation. A view is a
   string-keyed map interface over data that stays where it already is, such
