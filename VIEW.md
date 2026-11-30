@@ -1,9 +1,5 @@
 # CFL map views
 
-> **Experimental.** Names, layouts, and semantics in `cfl_view.h` can change in
-> any release until this notice is removed. Do not rely on binary compatibility
-> across CFL versions.
-
 `cfl_view` is a performance optimization for high-load environments where
 transforming key/value data is on the hot path. It gives the logical interface
 of a string-keyed map over data that stays where it already is: the bytes it
@@ -103,8 +99,16 @@ table allocation, so one view serves many maps without allocating again.
 
 `cfl_view_release()` frees the copies and the variants of the current load
 without starting a new one. The view is then empty and detached from the data
-it described: pending edits are dropped and a commit has nothing to write.
-`cfl_view_reset()` calls it when there is something to free.
+it described: pending edits are dropped, and a commit returns an error
+because there is no list to write to. `cfl_view_reset()` calls it when there
+is something to free. `cfl_view_destroy()` accepts `NULL`; every other call
+needs a view that was initialized.
+
+The structures in `cfl_view.h` are public so that the calls on the hot path
+(loading, counting, finding a key, walking the entries) compile inline. Their
+layout is part of the interface: within a major version of CFL, members keep
+their meaning and their order. Read them through the functions where one
+exists, and initialize a view only with `cfl_view_init()`.
 
 ### Reading
 
@@ -221,12 +225,18 @@ arena, and `cfl_view_materialize_at()` builds one heap variant from one value.
 - **Values read from a variant entry.** What `cfl_view_value_at()` returns
   for a variant entry, and anything reached through `as_variant`, belongs to
   that variant. It is gone when the pair is removed or its value replaced,
-  and when the view is reset. The one exception is handing the string or
+  when the view is reset, and when a commit copies the variant into a list
+  that uses another allocator. The one exception is handing the string or
   bytes of such an entry back to `cfl_view_set_at()` at the same position:
   the view keeps a copy.
 - **Entry pointers.** A pointer returned by `cfl_view_entry_at()` is valid
-  until the next append, removal, reserve, or reset. Passing the `value` of
-  an entry to `cfl_view_append()` is safe.
+  until the next append, removal, reserve, reset, or commit.
+- **Entry values.** The `value` member of a literal or variant entry is what
+  a read of the pair returns, and it can be passed to `cfl_view_append()` or
+  `cfl_view_set_at()` when it is a scalar. For a variant entry the object
+  itself is `source.variant`, and a string or bytes `value` borrows from it.
+  The `value` of a source entry is not set: read it with
+  `cfl_view_value_at()`.
 - **Threads.** A view is not thread-safe. It can move between threads only
   together with its data, and never while a call is using it.
 
@@ -266,16 +276,24 @@ pairs are destroyed, renamed pairs get the new key, and added or replaced
 pairs are created at the position they have in the view. Variants owned by the
 view move into the list, or are copied when the list uses a different
 allocator. After a successful commit every entry is a source entry again, so
-the view can keep being used.
+the view can keep being used. Keys and values that other pairs of the same
+view borrow, from a renamed key or from a variant owned by the view, are
+written before the commit frees what they point to.
+
+The list a view was loaded over cannot be handed to that view as a value, on
+its own or inside another object: the append and set calls reject it.
 
 A commit fails when an allocation fails, when a key or a string or bytes
 value is larger than `INT_MAX`, or when the list rejects an object: one that
 contains the list itself, or that nests too deep. The list can then hold part
 of the edits, including both the old and the new pair of a replaced value. The
-list and the view stay valid.
+list and the view stay valid, the edits that were not written stay pending,
+and the commit can be called again.
 
-A load that fails leaves the view empty and detached from the list, so a
-commit after it has nothing to write and returns an error.
+`cfl_view_kvlist_commit()` returns 0 without touching the list when the view
+is not modified, and an error for a view that is not loaded over a kvlist. A
+load that fails leaves the view empty and detached from the list, so a commit
+after it returns an error.
 
 ```c
 struct cfl_view view;
@@ -321,7 +339,8 @@ struct cfl_view_backend {
 
 - `struct_size` is `sizeof(struct cfl_view_backend)`. Members added to the end
   of the structure in a later version are only read from a backend that is
-  large enough to have them.
+  large enough to have them, and a callback the declared size does not reach
+  counts as `NULL`.
 - `value` reads a source value without allocating. `out` arrives zeroed. For a
   container it sets only the type, unless a CFL object already exists.
 - `materialize` builds an owned heap variant from a source value, including
@@ -448,7 +467,9 @@ the source and target formats match, an unmodified source entry
 raw span, and `cfl_view_modified()` tells whether the whole map can be copied
 unchanged. An encoder that wrote the edits somewhere else calls
 `cfl_view_modified_clear()`, and the view reads as unmodified until the next
-edit; `cfl_view_kvlist_commit()` does it for a kvlist.
+edit; `cfl_view_kvlist_commit()` does it for a kvlist. Do not clear the mark
+of a kvlist view yourself: a commit of an unmodified view writes nothing, so
+the pending edits would wait for the next edit to be committed.
 
 ## Limits
 

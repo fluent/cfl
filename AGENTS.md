@@ -22,7 +22,7 @@ and usable both as a bundled dependency and as an installed library.
 
 Start architecture work with [README.md](README.md), the relevant public header,
 and its matching source and test file. Arena ownership and tuning are detailed
-in [ARENA.md](ARENA.md). The experimental map views, their ownership rules, and
+in [ARENA.md](ARENA.md). The map views, their ownership rules, and
 the backend and encoder contracts are detailed in [VIEW.md](VIEW.md).
 
 ## Generated and bundled files
