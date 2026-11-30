@@ -30,8 +30,8 @@
 #include <cfl/cfl_arena.h>
 
 /*
- * EXPERIMENTAL: map views
- * =======================
+ * Map views
+ * =========
  * A view is a performance optimization for high-load environments where
  * transforming key/value data is on the hot path. It gives the logical
  * interface of a string-keyed map over data that stays where it already is:
@@ -40,8 +40,9 @@
  * for each of them. Nothing here replaces cfl_kvlist; a view can always be
  * materialized into one.
  *
- * This interface is experimental: names, layouts and semantics can change in
- * any release until this notice is removed. VIEW.md has the full guide.
+ * The structures below are public so that the calls on the hot path compile
+ * inline. Their layout is part of the interface: within a major version of
+ * CFL, members keep their meaning and their order. VIEW.md has the full guide.
  *
  * Model
  * -----
@@ -70,9 +71,10 @@
  *   cfl_view_append_variant() and cfl_view_set_variant_at().
  * - What a read returns from a variant entry (a cfl_view_value, or anything
  *   reached through 'as_variant') belongs to that variant: it is gone when
- *   the pair is removed or its value replaced, and when the view is reset.
+ *   the pair is removed or its value replaced, when the view is reset, and
+ *   when a commit copies the variant into a list of another allocator.
  * - A pointer returned by cfl_view_entry_at() is valid until the next
- *   append, removal, reserve or reset.
+ *   append, removal, reserve, reset or commit.
  * - A view is not thread safe. It can move between threads only together
  *   with its data, and never while a call is using it.
  */
@@ -112,10 +114,12 @@ struct cfl_view_entry {
     union {
         int64_t index;
         void *pointer;
+        struct cfl_variant *variant;       /* variant entries: the object */
     } source;                              /* backend handle of the pair */
     struct cfl_view_ref cache;             /* backend private, source entries only:
                                             * empty unless the backend loads it */
-    struct cfl_view_value value;           /* literal and variant entries only */
+    struct cfl_view_value value;           /* literal and variant entries only:
+                                            * what a read of the pair returns */
 };
 
 struct cfl_view;
@@ -127,7 +131,8 @@ struct cfl_view;
  *
  * 'struct_size' is sizeof(struct cfl_view_backend) as the backend was
  * compiled. Members added to the end of this structure in a later version
- * are only read from a backend that is large enough to have them.
+ * are only read from a backend that is large enough to have them, and a
+ * callback the declared size does not reach counts as NULL.
  */
 struct cfl_view_backend {
     size_t struct_size;
@@ -154,6 +159,10 @@ struct cfl_view {
     struct cfl_arena *storage;             /* copies, created on first use */
 };
 
+/*
+ * A view is initialized once and destroyed once; cfl_view_destroy() accepts
+ * NULL. Every other call needs an initialized view.
+ */
 void cfl_view_init(struct cfl_view *view);
 void cfl_view_destroy(struct cfl_view *view);
 int cfl_view_reserve(struct cfl_view *view, size_t capacity);
@@ -161,7 +170,7 @@ int cfl_view_reserve(struct cfl_view *view, size_t capacity);
 /*
  * Free the copies and the variants of the current load and leave the view
  * empty and detached from the data it described: pending edits are dropped
- * and a commit has nothing to write. The entry table and the copy mode are
+ * and a commit returns an error. The entry table and the copy mode are
  * kept. cfl_view_reset() calls it when there is something to free.
  */
 void cfl_view_release(struct cfl_view *view);
@@ -295,7 +304,8 @@ static inline int cfl_view_modified(const struct cfl_view *view)
 /*
  * Encoder side: clear the mark once the edits were written somewhere else,
  * so the view reads as unmodified until the next edit. The entries are not
- * changed. cfl_view_kvlist_commit() does it for a kvlist.
+ * changed. cfl_view_kvlist_commit() does it for a kvlist: do not call this
+ * on a kvlist view, whose commit writes nothing while the mark is clear.
  */
 static inline void cfl_view_modified_clear(struct cfl_view *view)
 {
@@ -362,7 +372,8 @@ int cfl_view_set_at(struct cfl_view *view, size_t index,
  * Append or set a CFL object of any type. The view takes ownership of the
  * variant on success and destroys it when the pair is removed or replaced,
  * or when the view is reset. The variant must not belong to a container. An
- * arena variant is accepted as long as its arena outlives the entry.
+ * arena variant is accepted as long as its arena outlives the entry. The
+ * list a view was loaded over is rejected, on its own or inside an object.
  */
 int cfl_view_append_variant(struct cfl_view *view, const char *key, size_t key_size,
                             struct cfl_variant *value);
@@ -569,10 +580,15 @@ struct cfl_variant *cfl_view_materialize_at(struct cfl_view *view, size_t index)
  * key or a string or bytes value is larger than INT_MAX, or when the list
  * rejects an object (one that contains the list, or nests too deep). It can
  * then leave the list with part of the edits applied, including both the old
- * and the new pair of a replaced value; the list and the view stay valid.
+ * and the new pair of a replaced value; the list and the view stay valid,
+ * and the commit can be called again. What other pairs of the view borrow,
+ * from a renamed key or from a variant of the view, is written before the
+ * commit frees it.
  *
- * A load that fails leaves the view empty and detached from the list, so a
- * commit after it has nothing to write.
+ * A commit returns 0 without touching the list when the view is not
+ * modified, and -1 for a view that is not loaded over a kvlist. A load that
+ * fails leaves the view empty and detached from the list, so a commit after
+ * it returns -1.
  */
 int cfl_view_kvlist_load(struct cfl_view *view, struct cfl_kvlist *kvlist);
 int cfl_view_kvlist_commit(struct cfl_view *view);
