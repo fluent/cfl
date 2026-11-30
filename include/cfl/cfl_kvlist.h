@@ -49,6 +49,9 @@ struct cfl_kvlist {
     struct cfl_array   *parent_array;
     struct cfl_kvlist  *parent_kvlist;
     struct cfl_arena *arena;
+
+    /* deepest chain of containers this one has held: see struct cfl_array */
+    size_t              nesting;
 };
 
 struct cfl_kvlist *cfl_kvlist_create();
