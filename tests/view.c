@@ -17,6 +17,9 @@
  *  limitations under the License.
  */
 
+#include <limits.h>
+#include <stddef.h>
+
 #include <cfl/cfl.h>
 #include <cfl/cfl_view.h>
 
@@ -1107,7 +1110,303 @@ static void resizable_arrays(void)
     cfl_kvlist_destroy(kvlist);
 }
 
+/* The value of an entry reads the same for a literal and for an object. */
+static void entry_values(void)
+{
+    struct cfl_view view;
+    struct cfl_view_value value;
+    struct cfl_variant *variant;
+    struct cfl_array *array;
+    const struct cfl_view_entry *entry;
+
+    cfl_view_init(&view);
+    cfl_view_reset(&view, &opaque_backend, NULL);
+
+    variant = cfl_variant_create_from_string("hello");
+    TEST_ASSERT(variant != NULL);
+    TEST_ASSERT(cfl_view_append_variant(&view, KEY("text"), variant) == 0);
+    entry = cfl_view_entry_at(&view, 0);
+    TEST_CHECK(entry->origin == CFL_VIEW_ENTRY_VARIANT && entry->source.variant == variant);
+    TEST_CHECK(entry->value.type == CFL_VARIANT_STRING);
+    TEST_CHECK(ref_is(&entry->value.data.as_bytes, "hello"));
+    TEST_CHECK(entry->cache.data == NULL && entry->cache.size == 0);
+
+    variant = cfl_variant_create_from_int64(42);
+    TEST_ASSERT(variant != NULL);
+    TEST_ASSERT(cfl_view_append_variant(&view, KEY("number"), variant) == 0);
+
+    array = cfl_array_create(1);
+    TEST_ASSERT(array != NULL);
+    TEST_ASSERT(cfl_view_append_array(&view, KEY("list"), array) == 0);
+    entry = cfl_view_entry_at(&view, 2);
+    TEST_CHECK(entry->value.type == CFL_VARIANT_ARRAY);
+    TEST_CHECK(entry->value.data.as_variant == entry->source.variant);
+    TEST_CHECK(entry->value.data.as_variant->data.as_array == array);
+
+    /* the value of an object entry is a valid scalar for an edit */
+    TEST_CHECK(cfl_view_append(&view, KEY("text2"), &cfl_view_entry_at(&view, 0)->value) == 0);
+    TEST_ASSERT(cfl_view_value_at(&view, 3, &value) == 0);
+    TEST_CHECK(value.type == CFL_VARIANT_STRING && ref_is(&value.data.as_bytes, "hello"));
+    TEST_CHECK(cfl_view_append(&view, KEY("number2"), &cfl_view_entry_at(&view, 1)->value) == 0);
+    TEST_ASSERT(cfl_view_value_at(&view, 4, &value) == 0);
+    TEST_CHECK(value.type == CFL_VARIANT_INT && value.data.as_int64 == 42);
+    entry = cfl_view_entry_at(&view, 4);
+    TEST_CHECK(entry->origin == CFL_VIEW_ENTRY_LITERAL);
+    TEST_CHECK(entry->cache.data == NULL && entry->cache.size == 0);
+
+    /* a container is not a scalar, whatever entry it comes from */
+    TEST_CHECK(cfl_view_append(&view, KEY("list2"), &cfl_view_entry_at(&view, 2)->value) == -1);
+    TEST_CHECK(cfl_view_set_at(&view, 0, &cfl_view_entry_at(&view, 2)->value) == -1);
+    TEST_CHECK(cfl_view_count(&view) == 5);
+
+    /* replacing the object keeps the description in step */
+    variant = cfl_variant_create_from_bool(CFL_TRUE);
+    TEST_ASSERT(variant != NULL);
+    TEST_ASSERT(cfl_view_set_variant_at(&view, 0, variant) == 0);
+    entry = cfl_view_entry_at(&view, 0);
+    TEST_CHECK(entry->value.type == CFL_VARIANT_BOOL && entry->value.data.as_bool == 1);
+
+    TEST_CHECK(cfl_view_value_at(&view, 0, NULL) == -1);
+
+    cfl_view_destroy(&view);
+    cfl_view_destroy(NULL);
+}
+
+static void check_string(struct cfl_kvlist *kvlist, char *key, const char *expected)
+{
+    struct cfl_variant *fetched;
+
+    fetched = cfl_kvlist_fetch(kvlist, key);
+    if (!TEST_CHECK(fetched != NULL && fetched->type == CFL_VARIANT_STRING)) {
+        return;
+    }
+    TEST_CHECK(strcmp(fetched->data.as_string, expected) == 0);
+    TEST_MSG("'%s': got '%s', expected '%s'", key, fetched->data.as_string, expected);
+}
+
+/*
+ * A commit copies an object that lives in another allocator than the list.
+ * The pairs that borrow its bytes are written before the original is freed.
+ */
+static void commit_keeps_borrowed_objects(void)
+{
+    int round;
+    struct cfl_view view;
+    struct cfl_view_value value;
+    struct cfl_arena *list_arena;
+    struct cfl_arena *value_arena;
+    struct cfl_kvlist *kvlist;
+    struct cfl_variant *variant;
+    const struct cfl_view_entry *entry;
+
+    for (round = 0; round < 2; round++) {
+        /* an arena list with a heap object, then a heap list with an arena object */
+        list_arena = round == 0 ? cfl_arena_create(1024) : NULL;
+        value_arena = round == 0 ? NULL : cfl_arena_create(1024);
+        TEST_ASSERT((round == 0 ? list_arena : value_arena) != NULL);
+
+        kvlist = cfl_kvlist_create_in(list_arena);
+        TEST_ASSERT(kvlist != NULL);
+        TEST_ASSERT(cfl_kvlist_insert_string(kvlist, "first", "1") == 0);
+
+        cfl_view_init(&view);
+        TEST_ASSERT(cfl_view_kvlist_load(&view, kvlist) == 0);
+        variant = cfl_variant_create_from_string_s_in(value_arena, "the-bytes-of-the-object",
+                                                      23, CFL_FALSE);
+        TEST_ASSERT(variant != NULL);
+        TEST_ASSERT(cfl_view_append_variant(&view, KEY("object"), variant) == 0);
+        TEST_ASSERT(cfl_view_value_at(&view, 1, &value) == 0);
+        TEST_ASSERT(cfl_view_append_string(&view, KEY("borrower"), value.data.as_bytes.data,
+                                           value.data.as_bytes.size) == 0);
+        /* a key borrowed from the object too */
+        TEST_ASSERT(cfl_view_append_int64(&view, value.data.as_bytes.data, 3, 7) == 0);
+
+        TEST_CHECK(cfl_view_kvlist_commit(&view) == 0);
+        check_string(kvlist, "object", "the-bytes-of-the-object");
+        check_string(kvlist, "borrower", "the-bytes-of-the-object");
+        TEST_CHECK(cfl_kvlist_fetch(kvlist, "the") != NULL);
+        TEST_CHECK(cfl_kvlist_count(kvlist) == 4);
+
+        /* every entry is a plain source entry of the list again */
+        entry = cfl_view_entry_at(&view, 1);
+        TEST_CHECK(entry->origin == CFL_VIEW_ENTRY_SOURCE && entry->key_changed == 0);
+        TEST_CHECK(entry->cache.data == NULL && entry->cache.size == 0);
+        TEST_CHECK(ref_is(&entry->key, "object"));
+        entry = cfl_view_entry_at(&view, 2);
+        TEST_CHECK(entry->origin == CFL_VIEW_ENTRY_SOURCE);
+        TEST_CHECK(entry->cache.data == NULL && entry->cache.size == 0);
+
+        cfl_view_destroy(&view);
+        cfl_kvlist_destroy(kvlist);
+        if (list_arena != NULL) {
+            cfl_arena_destroy(list_arena);
+        }
+        if (value_arena != NULL) {
+            cfl_arena_destroy(value_arena);
+        }
+    }
+}
+
+/*
+ * A commit that fails after it copied an object gives the object back to its
+ * entry: what borrows from it stays valid, and the commit can be tried again.
+ */
+static void commit_failure_returns_objects(void)
+{
+    struct cfl_view view;
+    struct cfl_view_value value;
+    struct cfl_arena *arena;
+    struct cfl_kvlist *kvlist;
+    struct cfl_variant *variant;
+    const struct cfl_view_entry *entry;
+
+    arena = cfl_arena_create(1024);
+    TEST_ASSERT(arena != NULL);
+    kvlist = cfl_kvlist_create_in(arena);
+    TEST_ASSERT(kvlist != NULL);
+    TEST_ASSERT(cfl_kvlist_insert_string(kvlist, "first", "1") == 0);
+
+    cfl_view_init(&view);
+    TEST_ASSERT(cfl_view_kvlist_load(&view, kvlist) == 0);
+    variant = cfl_variant_create_from_string("the-bytes-of-the-object");
+    TEST_ASSERT(variant != NULL);
+    TEST_ASSERT(cfl_view_append_variant(&view, KEY("object"), variant) == 0);
+    TEST_ASSERT(cfl_view_value_at(&view, 1, &value) == 0);
+    TEST_ASSERT(cfl_view_append_string(&view, KEY("borrower"), value.data.as_bytes.data,
+                                       value.data.as_bytes.size) == 0);
+    /* a key no list accepts: the bytes are never read */
+    TEST_ASSERT(cfl_view_append_int64(&view, "x", (size_t) INT_MAX + 1, 1) == 0);
+
+    TEST_CHECK(cfl_view_kvlist_commit(&view) == -1);
+    TEST_CHECK(cfl_view_modified(&view));
+    entry = cfl_view_entry_at(&view, 1);
+    TEST_ASSERT(entry->origin == CFL_VIEW_ENTRY_VARIANT && entry->source.variant == variant);
+    TEST_CHECK(entry->cache.data == NULL);
+    TEST_CHECK(ref_is(&entry->key, "object"));
+    TEST_CHECK(cfl_kvlist_fetch(kvlist, "object") == NULL);
+    TEST_ASSERT(cfl_view_value_at(&view, 1, &value) == 0);
+    TEST_CHECK(ref_is(&value.data.as_bytes, "the-bytes-of-the-object"));
+
+    /* without the pair that cannot be written, everything arrives */
+    TEST_ASSERT(cfl_view_remove_at(&view, 3) == 0);
+    TEST_CHECK(cfl_view_kvlist_commit(&view) == 0);
+    check_string(kvlist, "object", "the-bytes-of-the-object");
+    check_string(kvlist, "borrower", "the-bytes-of-the-object");
+    TEST_CHECK(cfl_kvlist_count(kvlist) == 3);
+
+    cfl_view_destroy(&view);
+    cfl_kvlist_destroy(kvlist);
+    cfl_arena_destroy(arena);
+}
+
+/* A fixed array keeps its free slots when it is copied. */
+static void fixed_array_slots(void)
+{
+    struct cfl_view view;
+    struct cfl_array *array;
+    struct cfl_kvlist *kvlist;
+    struct cfl_kvlist *copy;
+    struct cfl_variant *fetched;
+
+    array = cfl_array_create(3);
+    TEST_ASSERT(array != NULL);
+    TEST_ASSERT(cfl_array_append_int64(array, 1) == 0);
+    kvlist = cfl_kvlist_create();
+    TEST_ASSERT(kvlist != NULL);
+    TEST_ASSERT(cfl_kvlist_insert_array(kvlist, "fixed", array) == 0);
+
+    cfl_view_init(&view);
+    TEST_ASSERT(cfl_view_kvlist_load(&view, kvlist) == 0);
+    copy = cfl_view_materialize(&view);
+    TEST_ASSERT(copy != NULL);
+    fetched = cfl_kvlist_fetch(copy, "fixed");
+    TEST_ASSERT(fetched != NULL && fetched->type == CFL_VARIANT_ARRAY);
+    TEST_CHECK(cfl_array_append_int64(fetched->data.as_array, 2) == 0);
+    TEST_CHECK(cfl_array_append_int64(fetched->data.as_array, 3) == 0);
+    TEST_CHECK(cfl_array_append_int64(fetched->data.as_array, 4) != 0);
+
+    cfl_kvlist_destroy(copy);
+    cfl_view_destroy(&view);
+    cfl_kvlist_destroy(kvlist);
+}
+
+/* The list a view describes cannot become one of its own values. */
+static void own_list_is_rejected(void)
+{
+    struct cfl_view view;
+    struct cfl_kvlist *kvlist;
+    struct cfl_kvlist *outer;
+    struct cfl_variant *variant;
+
+    kvlist = cfl_kvlist_create();
+    TEST_ASSERT(kvlist != NULL);
+    TEST_ASSERT(cfl_kvlist_insert_string(kvlist, "first", "1") == 0);
+
+    cfl_view_init(&view);
+    TEST_ASSERT(cfl_view_kvlist_load(&view, kvlist) == 0);
+    TEST_CHECK(cfl_view_append_kvlist(&view, KEY("self"), kvlist) == -1);
+    TEST_CHECK(cfl_view_count(&view) == 1 && !cfl_view_modified(&view));
+
+    /* the list is still free to be owned by something else */
+    outer = cfl_kvlist_create();
+    TEST_ASSERT(outer != NULL);
+    TEST_ASSERT(cfl_kvlist_insert_kvlist(outer, "inner", kvlist) == 0);
+    variant = cfl_variant_create_from_kvlist(outer);
+    TEST_ASSERT(variant != NULL);
+    TEST_CHECK(cfl_view_append_variant(&view, KEY("around"), variant) == -1);
+    TEST_CHECK(cfl_view_set_variant_at(&view, 0, variant) == -1);
+    TEST_CHECK(cfl_view_count(&view) == 1 && !cfl_view_modified(&view));
+
+    cfl_view_destroy(&view);
+    cfl_variant_destroy(variant);
+}
+
+static int counting_value(struct cfl_view *view, const struct cfl_view_entry *entry,
+                          struct cfl_view_value *out)
+{
+    (void) view;
+    (void) entry;
+    out->type = CFL_VARIANT_INT;
+    out->data.as_int64 = 1;
+
+    return 0;
+}
+
+/* Callbacks are only read from a backend that declares room for them. */
+static void backend_size(void)
+{
+    int pair;
+    struct cfl_view view;
+    struct cfl_view_value value;
+    struct cfl_view_backend backend;
+
+    memset(&backend, 0, sizeof(backend));
+    backend.struct_size = sizeof(struct cfl_view_backend);
+    backend.name = "sized";
+    backend.value = counting_value;
+
+    cfl_view_init(&view);
+    cfl_view_reset(&view, &backend, NULL);
+    TEST_ASSERT(cfl_view_load_pointer(&view, KEY("a"), &pair) == 0);
+    TEST_CHECK(cfl_view_value_at(&view, 0, &value) == 0 && value.data.as_int64 == 1);
+
+    /* a backend that ends before its callbacks has none */
+    backend.struct_size = offsetof(struct cfl_view_backend, value);
+    TEST_CHECK(cfl_view_value_at(&view, 0, &value) == -1);
+    TEST_CHECK(cfl_view_materialize_at(&view, 0) == NULL);
+    backend.struct_size = 0;
+    TEST_CHECK(cfl_view_value_at(&view, 0, &value) == -1);
+
+    cfl_view_destroy(&view);
+}
+
 TEST_LIST = {
+    {"entry_values", entry_values},
+    {"commit_keeps_borrowed_objects", commit_keeps_borrowed_objects},
+    {"commit_failure_returns_objects", commit_failure_returns_objects},
+    {"fixed_array_slots", fixed_array_slots},
+    {"own_list_is_rejected", own_list_is_rejected},
+    {"backend_size", backend_size},
     {"loader_cache", loader_cache},
     {"empty_keys", empty_keys},
     {"own_values", own_values},
