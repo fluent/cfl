@@ -302,9 +302,11 @@ static inline int cfl_view_modified(const struct cfl_view *view)
 }
 
 /*
- * Encoder side: clear the mark once the edits were written somewhere else,
- * so the view reads as unmodified until the next edit. The entries are not
- * changed. cfl_view_kvlist_commit() does it for a kvlist: do not call this
+ * Encoder side: clear the mark once the edits were written somewhere else.
+ * It only records that the edits so far were written: the entries keep them,
+ * and the source still does not match the view. From then on the mark tells
+ * whether there are newer edits, not whether the source can be copied
+ * unchanged. cfl_view_kvlist_commit() does it for a kvlist: do not call this
  * on a kvlist view, whose commit writes nothing while the mark is clear.
  */
 static inline void cfl_view_modified_clear(struct cfl_view *view)
@@ -583,7 +585,8 @@ struct cfl_variant *cfl_view_materialize_at(struct cfl_view *view, size_t index)
  * and the new pair of a replaced value; the list and the view stay valid,
  * and the commit can be called again. What other pairs of the view borrow,
  * from a renamed key or from a variant of the view, is written before the
- * commit frees it.
+ * commit frees it. A variant that moves into the list first gets its own
+ * copy of every string or bytes payload it references, at any depth.
  *
  * A commit returns 0 without touching the list when the view is not
  * modified, and -1 for a view that is not loaded over a kvlist. A load that

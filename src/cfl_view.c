@@ -955,6 +955,8 @@ int cfl_view_kvlist_load(struct cfl_view *view, struct cfl_kvlist *kvlist)
     struct cfl_kvpair *pair;
 
     if (kvlist == NULL) {
+        /* like every failed load: a commit must not reach the previous list */
+        cfl_view_reset(view, NULL, NULL);
         return -1;
     }
 
@@ -972,10 +974,66 @@ int cfl_view_kvlist_load(struct cfl_view *view, struct cfl_kvlist *kvlist)
 }
 
 /*
+ * Make an object own, in its allocator, every string and bytes payload it
+ * references, at any depth. An object that moves into a list can reference
+ * bytes the commit is about to free: a key that is renamed, a pair that is
+ * removed, or another object of the view. A failure leaves the object valid,
+ * with part of its payloads still referenced.
+ */
+static int variant_own_payloads(struct cfl_variant *variant)
+{
+    size_t index;
+    cfl_sds_t owned;
+    struct cfl_list *head;
+    struct cfl_array *array;
+    struct cfl_kvpair *pair;
+
+    if (variant == NULL) {
+        return 0;
+    }
+
+    if (variant->type == CFL_VARIANT_STRING || variant->type == CFL_VARIANT_BYTES) {
+        if (!variant->referenced) {
+            return 0;
+        }
+        if (variant->size > INT_MAX) {
+            return -1;
+        }
+        owned = cfl_sds_create_len_in(variant->arena,
+                                      variant->size > 0 ? variant->data.as_string : "",
+                                      (int) variant->size);
+        if (owned == NULL) {
+            return -1;
+        }
+        variant->data.as_string = owned;
+        variant->referenced = CFL_FALSE;
+    }
+    else if (variant->type == CFL_VARIANT_ARRAY && variant->data.as_array != NULL) {
+        array = variant->data.as_array;
+        for (index = 0; index < array->entry_count; index++) {
+            if (variant_own_payloads(array->entries[index]) != 0) {
+                return -1;
+            }
+        }
+    }
+    else if (variant->type == CFL_VARIANT_KVLIST && variant->data.as_kvlist != NULL) {
+        cfl_list_foreach(head, &variant->data.as_kvlist->list) {
+            pair = cfl_list_entry(head, struct cfl_kvpair, _head);
+            if (variant_own_payloads(pair->val) != 0) {
+                return -1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+/*
  * Create the pair of a literal or variant entry at the tail of the list. An
  * object in another allocator than the list is copied, and the original is
  * returned in 'retired': other entries can borrow its bytes, so it lives
- * until the commit is over.
+ * until the commit is over. An object in the allocator of the list moves in
+ * as it is, once it owns the payloads it referenced.
  */
 static int kvlist_commit_entry(struct cfl_kvlist *kvlist, struct cfl_view_entry *entry,
                                struct cfl_variant **retired)
@@ -991,6 +1049,9 @@ static int kvlist_commit_entry(struct cfl_kvlist *kvlist, struct cfl_view_entry 
         /* hand the object over, through a copy when the allocators differ */
         owned = entry->source.variant;
         if (owned->arena == kvlist->arena) {
+            if (variant_own_payloads(owned) != 0) {
+                return -1;
+            }
             value = owned;
             cfl_container_release_variant(value);
         }
