@@ -4,6 +4,12 @@ This file records the notable changes in each CFL release.
 
 ## Unreleased
 
+- Map views, from the review of the Fluent Bit upgrade to this version:
+  `cfl_view_kvlist_load()` with a `NULL` list now detaches the view, so a
+  later commit cannot apply pending edits to the list it was loaded over;
+  and a variant that a commit moves into the list gets its own copy of the
+  string and bytes payloads it references, which could point at a key the
+  same commit renames or a pair it removes.
 - Fixed defects found by an audit of the interfaces other than map views:
   - The nesting limit of arrays and kvlists now also applies to a value that
     was built before it is attached, so a graph cannot get deeper than the
@@ -22,8 +28,10 @@ This file records the notable changes in each CFL release.
   - `cfl_utils_split()` no longer returns an empty entry for separators at
     the end of the input, and the entry that holds the rest of the line does
     not start with a separator.
-  - `cfl_kvlist_rename_s()` renames the first pair with the key, the one a
-    fetch returns. An empty bytes value prints as `""`, and a variant without
+  - `cfl_kvlist_rename_s()` renames the first pair whose key is exactly the
+    one given, the pair a case-sensitive fetch returns; it compares bytes,
+    while the default fetch ignores case. An empty bytes value prints as
+    `""`, and a variant without
     its container prints as `null`. The `cfl_container_*_contains_*()` walks
     count one level per container.
   - The runtime error report prints the right text when built with
