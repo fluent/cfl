@@ -94,6 +94,7 @@ static void kvlist_read(void)
     struct cfl_view view;
     struct cfl_view_value value;
     struct cfl_kvlist *kvlist;
+    const struct cfl_view_entry *entry;
 
     kvlist = sample_kvlist(NULL);
     cfl_view_init(&view);
@@ -105,7 +106,8 @@ static void kvlist_read(void)
     TEST_CHECK(cfl_view_find(&view, KEY("cloud")) == 7);
     TEST_CHECK(cfl_view_find(&view, KEY("missing")) == -1);
     TEST_CHECK(cfl_view_entry_at(&view, 8) == NULL);
-    TEST_CHECK(ref_is(&cfl_view_entry_at(&view, 1)->key, "status"));
+    entry = cfl_view_entry_at(&view, 1);
+    TEST_CHECK(entry != NULL && ref_is(&entry->key, "status"));
 
     TEST_CHECK(cfl_view_get(&view, KEY("name"), &value) == 1);
     TEST_CHECK(value.type == CFL_VARIANT_STRING && ref_is(&value.data.as_bytes, "checkout"));
@@ -465,8 +467,11 @@ static void variants(void)
     fetched = cfl_kvlist_fetch(kvlist, "text");
     TEST_CHECK(fetched != NULL && fetched->type == CFL_VARIANT_ARRAY &&
                cfl_array_size(fetched->data.as_array) == 1);
-    TEST_CHECK(variant->type == CFL_VARIANT_ARRAY &&
-               cfl_array_fetch_by_index(variant->data.as_array, 0)->data.as_int64 == 1);
+    TEST_CHECK(variant->type == CFL_VARIANT_ARRAY);
+    if (variant->type == CFL_VARIANT_ARRAY) {
+        fetched = cfl_array_fetch_by_index(variant->data.as_array, 0);
+        TEST_CHECK(fetched != NULL && fetched->data.as_int64 == 1);
+    }
 
     cfl_variant_destroy(variant);
     cfl_kvlist_destroy(kvlist);
@@ -1400,7 +1405,133 @@ static void backend_size(void)
     cfl_view_destroy(&view);
 }
 
+/* A load that is refused detaches the view from the list it was loaded over. */
+static void refused_load_detaches(void)
+{
+    struct cfl_view view;
+    struct cfl_kvlist *kvlist;
+
+    kvlist = cfl_kvlist_create();
+    TEST_ASSERT(kvlist != NULL);
+    TEST_ASSERT(cfl_kvlist_insert_string(kvlist, "host", "a") == 0);
+
+    cfl_view_init(&view);
+    TEST_ASSERT(cfl_view_kvlist_load(&view, kvlist) == 0);
+    TEST_ASSERT(cfl_view_rename_at(&view, 0, KEY("hostname")) == 0);
+
+    TEST_CHECK(cfl_view_kvlist_load(&view, NULL) == -1);
+    TEST_CHECK(cfl_view_count(&view) == 0);
+    TEST_CHECK(cfl_view_modified(&view) == 0);
+    TEST_CHECK(cfl_view_kvlist_commit(&view) == -1);
+
+    /* the pending rename did not reach the list */
+    TEST_CHECK(cfl_kvlist_count(kvlist) == 1);
+    TEST_CHECK(cfl_kvlist_fetch(kvlist, "host") != NULL);
+    TEST_CHECK(cfl_kvlist_fetch(kvlist, "hostname") == NULL);
+
+    cfl_view_destroy(&view);
+    cfl_kvlist_destroy(kvlist);
+}
+
+/*
+ * An object in the allocator of the list moves into it without a copy. The
+ * payloads it references are copied first: here they are the bytes of a key
+ * the same commit renames, and of a pair it removes.
+ */
+static void commit_owns_referenced_payloads(void)
+{
+    int round;
+    struct cfl_view view;
+    struct cfl_view_ref key;
+    struct cfl_view_value removed;
+    struct cfl_arena *arena;
+    struct cfl_array *array;
+    struct cfl_kvlist *kvlist;
+    struct cfl_kvlist *nested;
+    struct cfl_variant *variant;
+    struct cfl_variant *fetched;
+    struct cfl_variant *element;
+
+    for (round = 0; round < 2; round++) {
+        /* a heap list with heap objects, then both in one arena */
+        arena = round == 0 ? NULL : cfl_arena_create(1024);
+        TEST_ASSERT(round == 0 || arena != NULL);
+
+        kvlist = cfl_kvlist_create_in(arena);
+        TEST_ASSERT(kvlist != NULL);
+        TEST_ASSERT(cfl_kvlist_insert_string(kvlist, "host", "a") == 0);
+        TEST_ASSERT(cfl_kvlist_insert_string(kvlist, "gone", "removed-value") == 0);
+
+        cfl_view_init(&view);
+        TEST_ASSERT(cfl_view_kvlist_load(&view, kvlist) == 0);
+        key = cfl_view_entry_at(&view, 0)->key;
+        TEST_ASSERT(cfl_view_value_at(&view, 1, &removed) == 0);
+
+        /* a string that references the key */
+        variant = cfl_variant_create_from_string_s_in(arena, (char *) key.data, key.size,
+                                                      CFL_TRUE);
+        TEST_ASSERT(variant != NULL);
+        TEST_ASSERT(cfl_view_append_variant(&view, KEY("text"), variant) == 0);
+
+        /* an array with a string, bytes, and a nested list that reference bytes */
+        array = cfl_array_create_in(arena, 3);
+        TEST_ASSERT(array != NULL);
+        variant = cfl_variant_create_from_string_s_in(arena, (char *) key.data, key.size,
+                                                      CFL_TRUE);
+        TEST_ASSERT(variant != NULL && cfl_array_append(array, variant) == 0);
+        variant = cfl_variant_create_from_bytes_in(arena, (char *) key.data, key.size,
+                                                   CFL_TRUE);
+        TEST_ASSERT(variant != NULL && cfl_array_append(array, variant) == 0);
+        nested = cfl_kvlist_create_in(arena);
+        TEST_ASSERT(nested != NULL);
+        variant = cfl_variant_create_from_string_s_in(arena,
+                                                      (char *) removed.data.as_bytes.data,
+                                                      removed.data.as_bytes.size, CFL_TRUE);
+        TEST_ASSERT(variant != NULL && cfl_kvlist_insert(nested, "inner", variant) == 0);
+        TEST_ASSERT(cfl_array_append_kvlist(array, nested) == 0);
+        variant = cfl_variant_create_from_array_in(arena, array);
+        TEST_ASSERT(variant != NULL);
+        TEST_ASSERT(cfl_view_append_variant(&view, KEY("list"), variant) == 0);
+
+        TEST_ASSERT(cfl_view_rename_at(&view, 0, KEY("hostname")) == 0);
+        TEST_ASSERT(cfl_view_remove_at(&view, 1) == 0);
+        TEST_CHECK(cfl_view_kvlist_commit(&view) == 0);
+        cfl_view_destroy(&view);
+
+        TEST_CHECK(cfl_kvlist_count(kvlist) == 3);
+        fetched = cfl_kvlist_fetch(kvlist, "text");
+        TEST_CHECK(fetched != NULL && fetched->type == CFL_VARIANT_STRING &&
+                   !fetched->referenced && cfl_variant_size_get(fetched) == 4 &&
+                   memcmp(fetched->data.as_string, "host", 4) == 0);
+
+        fetched = cfl_kvlist_fetch(kvlist, "list");
+        TEST_CHECK(fetched != NULL && fetched->type == CFL_VARIANT_ARRAY &&
+                   cfl_array_size(fetched->data.as_array) == 3);
+        if (fetched != NULL && fetched->type == CFL_VARIANT_ARRAY &&
+            cfl_array_size(fetched->data.as_array) == 3) {
+            element = cfl_array_fetch_by_index(fetched->data.as_array, 0);
+            TEST_CHECK(element->type == CFL_VARIANT_STRING && !element->referenced &&
+                       memcmp(element->data.as_string, "host", 4) == 0);
+            element = cfl_array_fetch_by_index(fetched->data.as_array, 1);
+            TEST_CHECK(element->type == CFL_VARIANT_BYTES && !element->referenced &&
+                       memcmp(element->data.as_bytes, "host", 4) == 0);
+            element = cfl_array_fetch_by_index(fetched->data.as_array, 2);
+            TEST_CHECK(element->type == CFL_VARIANT_KVLIST);
+            if (element->type == CFL_VARIANT_KVLIST) {
+                check_string(element->data.as_kvlist, "inner", "removed-value");
+            }
+        }
+
+        cfl_kvlist_destroy(kvlist);
+        if (arena != NULL) {
+            cfl_arena_destroy(arena);
+        }
+    }
+}
+
 TEST_LIST = {
+    {"refused_load_detaches", refused_load_detaches},
+    {"commit_owns_referenced_payloads", commit_owns_referenced_payloads},
     {"entry_values", entry_values},
     {"commit_keeps_borrowed_objects", commit_keeps_borrowed_objects},
     {"commit_failure_returns_objects", commit_failure_returns_objects},
