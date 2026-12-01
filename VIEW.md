@@ -7,9 +7,11 @@ arrived in, another library's objects, or a native `cfl_kvlist`. A view lets
 code look up, rename, remove, replace, and add pairs without first building a
 CFL object for every key and value.
 
-Views do not replace `cfl_kvlist`. A view can always be materialized into a
-kvlist, and the normal CFL containers remain the right choice when the data
-already lives in them or has to outlive its source.
+Views do not replace `cfl_kvlist`. A view can be materialized into a kvlist
+when its backend has a `materialize` callback for the source entries that are
+left; literal and variant entries do not need it. The normal CFL containers
+remain the right choice when the data already lives in them or has to outlive
+its source.
 
 ## When to use a view
 
@@ -275,10 +277,12 @@ int cfl_view_kvlist_commit(struct cfl_view *view);
 pairs are destroyed, renamed pairs get the new key, and added or replaced
 pairs are created at the position they have in the view. Variants owned by the
 view move into the list, or are copied when the list uses a different
-allocator. After a successful commit every entry is a source entry again, so
-the view can keep being used. Keys and values that other pairs of the same
-view borrow, from a renamed key or from a variant owned by the view, are
-written before the commit frees what they point to.
+allocator. Either way the list ends up owning their data: a string or bytes
+payload that a variant references, at any depth, is copied. After a successful
+commit every entry is a source entry again, so the view can keep being used.
+Keys and values that other pairs of the same view borrow, from a renamed key
+or from a variant owned by the view, are written before the commit frees what
+they point to.
 
 The list a view was loaded over cannot be handed to that view as a value, on
 its own or inside another object: the append and set calls reject it.
@@ -464,12 +468,19 @@ static int encode_view(struct cfl_view *view, struct encoder *encoder)
 An encoder that knows the backend can do better than this generic walk. When
 the source and target formats match, an unmodified source entry
 (`origin == CFL_VIEW_ENTRY_SOURCE` and `key_changed == 0`) can be copied as a
-raw span, and `cfl_view_modified()` tells whether the whole map can be copied
-unchanged. An encoder that wrote the edits somewhere else calls
-`cfl_view_modified_clear()`, and the view reads as unmodified until the next
-edit; `cfl_view_kvlist_commit()` does it for a kvlist. Do not clear the mark
-of a kvlist view yourself: a commit of an unmodified view writes nothing, so
-the pending edits would wait for the next edit to be committed.
+raw span, and a view whose mark was never cleared and that reads as
+unmodified with `cfl_view_modified()` can be copied whole.
+
+An encoder that wrote the edits somewhere else calls
+`cfl_view_modified_clear()`. That only records that the edits so far were
+written: the entries keep them, and the original bytes of the map still do
+not match the view. After the mark was cleared, `cfl_view_modified()` tells
+whether there are edits newer than the last write, not whether the whole map
+can be copied unchanged; decide a raw copy per entry, as above.
+`cfl_view_kvlist_commit()` clears the mark for a kvlist, where it is safe
+because the commit made the list match the view. Do not clear the mark of a
+kvlist view yourself: a commit of an unmodified view writes nothing, so the
+pending edits would wait for the next edit to be committed.
 
 ## Limits
 
