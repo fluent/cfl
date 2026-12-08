@@ -97,7 +97,7 @@ jobs:
             artifacts/**/*
 
       - name: Release on tag
-        uses: softprops/action-gh-release@7c4723f7a335432393329f8f1c564994ce50185d # v3
+        uses: softprops/action-gh-release@6078ae6d65ada3719307dac387f99d2e809e103d # v3
         if: startsWith(github.ref, 'refs/tags/')
         with:
           generate_release_notes: true
